@@ -1,0 +1,189 @@
+name: Build ZWRT SG350H
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - '.github/workflows/build-zwrt-sg350h.yml'
+  workflow_dispatch:
+    inputs:
+      extra_config:
+        description: "追加 .config（每行一条，可留空）"
+        type: string
+        default: ""
+      release:
+        description: "发布到 Release（长期保存，否则仅 Artifact 14 天）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zwrt-sg350h
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: star_sg350h
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 5G
+      CCACHE_COMPRESS: "true"
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost 2>/dev/null || true
+          sudo docker image prune -af 2>/dev/null || true
+          df -h /
+
+      - name: Checkout your fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl \
+            device-tree-compiler ecj fastjar file flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man \
+            intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev \
+            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev \
+            libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev \
+            lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip-full patch \
+            pkgconf python3 python3-docutils python3-pip python3-ply \
+            python3-pyelftools python3-setuptools qemu-utils re2c rsync \
+            scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl \
+            unzip vim wget xmlto xxd zlib1g-dev zstd
+          ccache --version | head -1
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-sg350h-${{ github.sha }}
+          restore-keys: |
+            ccache-sg350h-
+            ccache-
+
+      - name: Restore download cache
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: dl-sg350h-${{ github.sha }}
+          restore-keys: |
+            dl-sg350h-
+            dl-
+
+      - name: Update and install feeds
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate .config
+        env:
+          EXTRA_CONFIG: ${{ inputs.extra_config }}
+        run: |
+          set -euo pipefail
+
+          {
+            echo "CONFIG_TARGET_zte=y"
+            echo "CONFIG_TARGET_zte_zx279133=y"
+            echo "CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y"
+            echo "CONFIG_TARGET_ROOTFS_INITRAMFS=y"
+            echo "CONFIG_CCACHE=y"
+          } > .config
+
+          # Tailscale runtime dependencies only. The tailscale/tailscaled
+          # binary is intentionally NOT compiled into the firmware; install
+          # it later with opkg. kmod-npu-tun PROVIDES kmod-tun on this target,
+          # so do NOT add CONFIG_PACKAGE_kmod-tun here (it would conflict).
+          echo "CONFIG_PACKAGE_ca-bundle=y" >> .config
+          echo "CONFIG_PACKAGE_ip-full=y" >> .config
+          echo "CONFIG_PACKAGE_nftables-json=y" >> .config
+          echo "CONFIG_PACKAGE_kmod-npu-tun=y" >> .config
+
+          if [ -n "$(printf '%s' "$EXTRA_CONFIG" | tr -d '[:space:]')" ]; then
+            printf '%s\n' "$EXTRA_CONFIG" >> .config
+          fi
+
+          make defconfig
+
+          echo "=== 关键配置 ==="
+          grep -E "^CONFIG_(TARGET_zte_zx279133_DEVICE_star_sg350h|PACKAGE_ca-bundle|PACKAGE_ip-full|PACKAGE_nftables-json|PACKAGE_kmod-npu-tun|PACKAGE_tailscale|CCACHE)" .config || true
+
+      - name: Download sources
+        run: |
+          set -o pipefail
+          make download -j8 2>&1 | tail -n 20 || make download -j1 2>&1 | tail -n 20
+
+      - name: Build firmware
+        run: |
+          set -o pipefail
+          if make -j"$(nproc)" 2>&1 | tee build.log; then
+            echo "编译成功"
+          else
+            echo "::error::并行编译失败，单线程重跑以获取完整错误上下文"
+            make -j1 V=s 2>&1 | tail -n 300
+            exit 1
+          fi
+          echo "=== 产物 ==="
+          find bin/targets/zte/zx279133 -type f \( -name '*.bin' -o -name '*.itb' -o -name '*.img' \) -exec ls -lh {} \;
+
+      - name: Collect artifacts
+        run: |
+          set -euo pipefail
+          SRC=bin/targets/zte/zx279133
+          OUT=out
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          cp -a "$SRC" "$OUT/"
+          rm -rf "$OUT/zx279133/packages" "$OUT"/zx279133/*/packages 2>/dev/null || true
+          ( cd "$OUT" && find . -type f \( -name '*.bin' -o -name '*.itb' -o -name '*.img' \) -print0 \
+              | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt )
+          cat "$OUT/SHA256SUMS.txt"
+          {
+            echo "### ZWRT SG350H"
+            echo ""
+            echo "源码：\`${{ github.repository }}@${{ github.ref_name }}\` (${{ github.sha }})"
+            echo ""
+            echo '```'
+            cat "$OUT/SHA256SUMS.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-sg350h-${{ github.run_number }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish to Release
+        if: ${{ inputs.release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="zwrt-sg350h-${{ github.run_number }}-$(date -u +%Y%m%d-%H%M)"
+          gh release create "$TAG" \
+            --title "ZWRT SG350H ${TAG}" \
+            --notes "源码：${{ github.repository }}@${{ github.ref_name }} (${{ github.sha }})" \
+            out/* || true
+          echo "已发布 Release：$TAG"
+
+      - name: Build log on failure
+        if: failure()
+        run: |
+          echo "=== 最后 200 行 ==="
+          tail -n 200 build.log 2>/dev/null || echo "无 build.log"
+          grep -nE "Error [0-9]+|error:|make.*Error" build.log 2>/dev/null | tail -n 40 || true
