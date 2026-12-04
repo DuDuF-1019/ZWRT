@@ -12,10 +12,6 @@ on:
         description: "IPTV：luci-app-zte-iptv（桥接 / 组播 / MSD Hub）"
         type: boolean
         default: true
-      plugin_prism:
-        description: "Prism：NPU TUN 透明代理与大陆分流"
-        type: boolean
-        default: true
       extra_config:
         description: "追加 .config（每行一条，可留空）"
         type: string
@@ -123,10 +119,6 @@ jobs:
             echo "CONFIG_PACKAGE_luci-app-zte-iptv=y" >> .config
           fi
 
-          if [ "${{ inputs.plugin_prism }}" != "false" ]; then
-            echo "CONFIG_PACKAGE_luci-app-prism=y" >> .config
-          fi
-
           if [ -n "$(printf '%s' "$EXTRA_CONFIG" | tr -d '[:space:]')" ]; then
             printf '%s\n' "$EXTRA_CONFIG" >> .config
           fi
@@ -134,7 +126,7 @@ jobs:
           make defconfig
 
           echo "=== 关键配置 ==="
-          grep -E "^CONFIG_(TARGET_zte_zx279133_DEVICE_star_sg350h|PACKAGE_ca-bundle|PACKAGE_ip-full|PACKAGE_nftables-json|PACKAGE_kmod-npu-tun|PACKAGE_luci-app-zte-iptv|PACKAGE_luci-app-prism|PACKAGE_tailscale|CCACHE)" .config || true
+          grep -E "^CONFIG_(TARGET_zte_zx279133_DEVICE_star_sg350h|PACKAGE_ca-bundle|PACKAGE_ip-full|PACKAGE_nftables-json|PACKAGE_kmod-npu-tun|PACKAGE_luci-app-zte-iptv|PACKAGE_tailscale|CCACHE)" .config || true
 
       - name: Download sources
         run: |
