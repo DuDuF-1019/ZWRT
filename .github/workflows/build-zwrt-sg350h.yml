@@ -1,0 +1,237 @@
+name: Build ZWRT SG350H
+
+# 目标：DuDuF-1019/ZWRT @ next（ZWRT v4.0 / ZFP V4.0）
+# 机型：STAR SG350H (CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h)
+# 插件：IPTV + Mesh（SG350H 作有线 AC，Wi-Fi 由外部 AP 提供）
+# Prism 不编译；Tailscale 只预置运行依赖，不编译本体
+on:
+  push:
+    branches:
+      - next
+    paths:
+      - '.github/workflows/build-zwrt-sg350h.yml'
+  workflow_dispatch:
+    inputs:
+      plugin_iptv:
+        description: "IPTV：luci-app-zte-iptv（桥接 / 组播 / MSD Hub）"
+        type: boolean
+        default: true
+      plugin_mesh:
+        description: "Mesh：luci-app-zte-mesh（SG350H 作有线 AC，管理外部 AP）"
+        type: boolean
+        default: true
+      extra_config:
+        description: "追加 .config（每行一条，可留空）"
+        type: string
+        default: ""
+      release:
+        description: "发布到 Release（长期保存，否则仅 Artifact 14 天）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zwrt-sg350h
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: star_sg350h
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 5G
+      CCACHE_COMPRESS: "true"
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost 2>/dev/null || true
+          sudo docker image prune -af 2>/dev/null || true
+          df -h /
+
+      - name: Checkout your fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          ref: next
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl \
+            device-tree-compiler ecj fastjar file flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man \
+            intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev \
+            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev \
+            libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev \
+            lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip-full patch \
+            pkgconf python3 python3-docutils python3-pip python3-ply \
+            python3-pyelftools python3-setuptools qemu-utils re2c rsync \
+            scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl \
+            unzip vim wget xmlto xxd zlib1g-dev zstd
+          ccache --version | head -1
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-sg350h-${{ github.sha }}
+          restore-keys: |
+            ccache-sg350h-
+            ccache-
+
+      - name: Restore download cache
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: dl-sg350h-${{ github.sha }}
+          restore-keys: |
+            dl-sg350h-
+            dl-
+
+      - name: Update and install feeds
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate .config
+        env:
+          EXTRA_CONFIG: ${{ inputs.extra_config }}
+        run: |
+          set -euo pipefail
+
+          {
+            echo "CONFIG_TARGET_zte=y"
+            echo "CONFIG_TARGET_zte_zx279133=y"
+            echo "CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y"
+            # 同时产出 squashfs-sysupgrade.bin 与独立的 initramfs.itb
+            echo "CONFIG_TARGET_ROOTFS_SQUASHFS=y"
+            echo "CONFIG_TARGET_ROOTFS_INITRAMFS=y"
+            echo "CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y"
+            echo "CONFIG_CCACHE=y"
+          } > .config
+
+          # Tailscale 运行依赖：只装依赖，不编译 tailscale/tailscaled 本体。
+          # 用 opkg install tailscale 安装本体。
+          # kmod-npu-tun 在 ZWRT 中 PROVIDES:=kmod-tun，切勿再启用 kmod-tun。
+          echo "CONFIG_PACKAGE_ca-bundle=y" >> .config
+          echo "CONFIG_PACKAGE_ip-full=y" >> .config
+          echo "CONFIG_PACKAGE_nftables-json=y" >> .config
+          echo "CONFIG_PACKAGE_kmod-npu-tun=y" >> .config
+
+          # IPTV（Prism 已移除，不写入 CONFIG_PACKAGE_luci-app-prism）
+          if [ "${{ inputs.plugin_iptv }}" != "false" ]; then
+            echo "CONFIG_PACKAGE_luci-app-zte-iptv=y" >> .config
+          fi
+
+          # Mesh：SG350H 无本地 Wi-Fi，zte-meshd 会自动进入 master（有线 AC），
+          # 通过 1905/L2 管理外部 AP；Wi-Fi 由外部 AP 提供。
+          # 默认保持 disabled，需要时到 LuCI → Mesh 页面手动开启。
+          if [ "${{ inputs.plugin_mesh }}" != "false" ]; then
+            echo "CONFIG_PACKAGE_luci-app-zte-mesh=y" >> .config
+          fi
+
+          if [ -n "$(printf '%s' "$EXTRA_CONFIG" | tr -d '[:space:]')" ]; then
+            printf '%s\n' "$EXTRA_CONFIG" >> .config
+          fi
+
+          make defconfig
+
+          echo "=== 关键配置 ==="
+          grep -E "^CONFIG_(TARGET_zte_zx279133_DEVICE_star_sg350h|TARGET_ROOTFS_SQUASHFS|TARGET_ROOTFS_INITRAMFS|TARGET_ROOTFS_INITRAMFS_SEPARATE|PACKAGE_ca-bundle|PACKAGE_ip-full|PACKAGE_nftables-json|PACKAGE_kmod-npu-tun|PACKAGE_luci-app-zte-iptv|PACKAGE_luci-app-zte-mesh|PACKAGE_zte-meshd|PACKAGE_tailscale|CCACHE)" .config || true
+
+          grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y" .config
+          grep -q "^CONFIG_PACKAGE_kmod-npu-tun=y" .config
+          if [ "${{ inputs.plugin_mesh }}" != "false" ]; then
+            grep -q "^CONFIG_PACKAGE_luci-app-zte-mesh=y" .config
+          fi
+
+      - name: Download sources
+        run: |
+          set -o pipefail
+          make download -j8 2>&1 | tail -n 20 || make download -j1 2>&1 | tail -n 20
+
+      - name: Build firmware
+        run: |
+          set -o pipefail
+          if make -j"$(nproc)" 2>&1 | tee build.log; then
+            echo "编译成功"
+          else
+            echo "::error::并行编译失败，单线程重跑以获取完整错误上下文"
+            make -j1 V=s 2>&1 | tail -n 300
+            exit 1
+          fi
+          echo "=== 产物 ==="
+          find bin/targets/zte/zx279133 -maxdepth 2 -type f \
+            \( -name '*.bin' -o -name '*.itb' -o -name '*.img' \) -exec ls -lh {} \;
+
+      - name: Collect artifacts
+        run: |
+          set -euo pipefail
+          SRC=bin/targets/zte/zx279133
+          OUT=out
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          cp -a "$SRC" "$OUT/"
+          # 保留 Packages 清单，删掉 .ipk 本体以减小 artifact
+          if [ -f "$OUT/zx279133/packages/Packages" ]; then
+            cp "$OUT/zx279133/packages/Packages" "$OUT/Packages.txt"
+          fi
+          rm -rf "$OUT/zx279133/packages" "$OUT"/zx279133/*/packages 2>/dev/null || true
+          ( cd "$OUT" && find . -type f \( -name '*.bin' -o -name '*.itb' -o -name '*.img' \) -print0 \
+              | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt )
+          cat "$OUT/SHA256SUMS.txt"
+          {
+            echo "### ZWRT SG350H"
+            echo ""
+            echo "源码：\`${{ github.repository }}@${{ github.ref_name }}\` (${{ github.sha }})"
+            echo ""
+            echo '```'
+            cat "$OUT/SHA256SUMS.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "$OUT/Packages.txt" ]; then
+            {
+              echo ""
+              echo "### 已编译的 LuCI 包"
+              echo ""
+              echo '```'
+              grep '^Package: luci' "$OUT/Packages.txt" | sed 's/^Package: //' || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-sg350h-${{ github.run_number }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish to Release
+        if: ${{ inputs.release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="zwrt-sg350h-${{ github.run_number }}-$(date -u +%Y%m%d-%H%M)"
+          gh release create "$TAG" \
+            --title "ZWRT SG350H ${TAG}" \
+            --notes "源码：${{ github.repository }}@${{ github.ref_name }} (${{ github.sha }})" \
+            out/* || true
+          echo "已发布 Release：$TAG"
+
+      - name: Build log on failure
+        if: failure()
+        run: |
+          echo "=== 最后 200 行 ==="
+          tail -n 200 build.log 2>/dev/null || echo "无 build.log"
+          grep -nE "Error [0-9]+|error:|make.*Error" build.log 2>/dev/null | tail -n 40 || true
