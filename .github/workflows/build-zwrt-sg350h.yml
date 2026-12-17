@@ -3,7 +3,8 @@ name: Build ZWRT SG350H
 # 目标：DuDuF-1019/ZWRT @ next（ZWRT v4.0 / ZFP V4.0）
 # 机型：STAR SG350H (CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h)
 # 插件：IPTV + Mesh（SG350H 作有线 AC，Wi-Fi 由外部 AP 提供）
-# Prism 不编译；Tailscale 只预置运行依赖，不编译本体
+# 另编译进固件：autoreboot / lumen / wol / prism
+# Tailscale 只预置运行依赖，不编译本体
 on:
   push:
     branches:
@@ -138,6 +139,12 @@ jobs:
             echo "CONFIG_PACKAGE_luci-app-zte-mesh=y" >> .config
           fi
 
+          # 固定编译进固件的 LuCI 应用
+          echo "CONFIG_PACKAGE_luci-app-autoreboot=y" >> .config
+          echo "CONFIG_PACKAGE_luci-app-lumen=y" >> .config
+          echo "CONFIG_PACKAGE_luci-app-wol=y" >> .config
+          echo "CONFIG_PACKAGE_luci-app-prism=y" >> .config
+
           if [ -n "$(printf '%s' "$EXTRA_CONFIG" | tr -d '[:space:]')" ]; then
             printf '%s\n' "$EXTRA_CONFIG" >> .config
           fi
@@ -145,13 +152,19 @@ jobs:
           make defconfig
 
           echo "=== 关键配置 ==="
-          grep -E "^CONFIG_(TARGET_zte_zx279133_DEVICE_star_sg350h|TARGET_ROOTFS_SQUASHFS|TARGET_ROOTFS_INITRAMFS|TARGET_ROOTFS_INITRAMFS_SEPARATE|PACKAGE_ca-bundle|PACKAGE_ip-full|PACKAGE_nftables-json|PACKAGE_kmod-npu-tun|PACKAGE_luci-app-zte-iptv|PACKAGE_luci-app-zte-mesh|PACKAGE_zte-meshd|PACKAGE_tailscale|CCACHE)" .config || true
+          grep -E "^CONFIG_(TARGET_zte_zx279133_DEVICE_star_sg350h|TARGET_ROOTFS_SQUASHFS|TARGET_ROOTFS_INITRAMFS|TARGET_ROOTFS_INITRAMFS_SEPARATE|PACKAGE_ca-bundle|PACKAGE_ip-full|PACKAGE_nftables-json|PACKAGE_kmod-npu-tun|PACKAGE_luci-app-zte-iptv|PACKAGE_luci-app-zte-mesh|PACKAGE_luci-app-autoreboot|PACKAGE_luci-app-lumen|PACKAGE_luci-app-wol|PACKAGE_luci-app-prism|PACKAGE_zte-meshd|PACKAGE_tailscale|CCACHE)" .config || true
 
           grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y" .config
           grep -q "^CONFIG_PACKAGE_kmod-npu-tun=y" .config
           if [ "${{ inputs.plugin_mesh }}" != "false" ]; then
             grep -q "^CONFIG_PACKAGE_luci-app-zte-mesh=y" .config
           fi
+          for pkg in luci-app-autoreboot luci-app-lumen luci-app-wol luci-app-prism; do
+            grep -q "^CONFIG_PACKAGE_${pkg}=y" .config || {
+              echo "::error::缺少 $pkg，构建中止"
+              exit 1
+            }
+          done
 
       - name: Download sources
         run: |
